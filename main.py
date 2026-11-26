@@ -9,45 +9,68 @@ app = Flask(__name__)
 def home():
     return "SMS Server is Running", 200
 
+
 @app.route("/webhook", methods=["GET", "POST"])
 def webhook():
 
     data = request.get_json(silent=True) or {}
+    payload = data.get("payload") or {}
     params = request.values
 
-    raw_message = (
-        data.get("msg")
-        or (data.get("payload") or {}).get("message")
+    raw = (
+        payload.get("message")
+        or data.get("msg")
         or params.get("msg")
         or params.get("text")
         or params.get("message")
         or ""
     )
 
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+
     sender = ""
-    message = raw_message
+    sim = ""
+    message = ""
 
-    match = re.search(
-        r'From\s*:\s*([+0-9][0-9\s-]{6,})',
-        raw_message,
-        re.IGNORECASE
-    )
+    if lines:
+        match = re.search(
+            r'From\s*:\s*([+0-9][0-9\s-]*)',
+            lines[0],
+            re.IGNORECASE
+        )
 
-    if match:
-        sender = match.group(1).strip()
-        message = raw_message[match.end():].strip()
+        if match:
+            sender = re.sub(r'[\s-]', '', match.group(1))
+
+            remaining = lines[0][match.end():].strip()
+            if remaining:
+                lines[0] = remaining
+            else:
+                lines = lines[1:]
+
+    if lines:
+        parts = lines[0].split(maxsplit=1)
+
+        if parts[0].isdigit() and len(parts[0]) >= 10:
+            sim = parts[0]
+            message = parts[1] if len(parts) > 1 else ""
+            message = " ".join([message] + lines[1:]).strip()
+        else:
+            message = " ".join(lines).strip()
 
     print("========== NEW SMS ==========", flush=True)
     print("SENDER:", sender, flush=True)
+    print("SIM:", sim, flush=True)
     print("MESSAGE:", message, flush=True)
-    print("RAW:", dict(params), flush=True)
     print("=============================", flush=True)
 
     return jsonify({
         "status": "success",
-        "phone": sender,
-        "text": message
+        "sender": sender,
+        "sim": sim,
+        "message": message
     }), 200
+
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
