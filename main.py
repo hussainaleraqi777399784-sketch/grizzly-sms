@@ -1,7 +1,7 @@
 
-
 from flask import Flask, request, jsonify
 import os
+import re
 
 app = Flask(__name__)
 
@@ -13,16 +13,40 @@ def home():
 def webhook():
 
     data = request.get_json(silent=True) or {}
+    params = request.values
+
+    raw_message = (
+        data.get("msg")
+        or (data.get("payload") or {}).get("message")
+        or params.get("msg")
+        or params.get("text")
+        or params.get("message")
+        or ""
+    )
+
+    sender = ""
+    message = raw_message
+
+    match = re.search(
+        r'From\s*:\s*([+0-9][0-9\s-]{6,})',
+        raw_message,
+        re.IGNORECASE
+    )
+
+    if match:
+        sender = match.group(1).strip()
+        message = raw_message[match.end():].strip()
 
     print("========== NEW SMS ==========", flush=True)
-    print("METHOD:", request.method, flush=True)
-    print("RAW DATA:", request.get_data(as_text=True), flush=True)
-    print("JSON DATA:", data, flush=True)
-    print("FORM DATA:", dict(request.values), flush=True)
+    print("SENDER:", sender, flush=True)
+    print("MESSAGE:", message, flush=True)
+    print("RAW:", dict(params), flush=True)
     print("=============================", flush=True)
 
     return jsonify({
-        "status": "success"
+        "status": "success",
+        "phone": sender,
+        "text": message
     }), 200
 
 if __name__ == "__main__":
