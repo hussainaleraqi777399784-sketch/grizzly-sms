@@ -59,9 +59,11 @@ def webhook():
             message = " ".join(lines).strip()
 
     print("========== NEW SMS ==========", flush=True)
-    print("SENDER:", sender, flush=True)
-    print("SIM:", sim, flush=True)
-    print("MESSAGE:", message, flush=True)
+    
+print(sender, flush=True)
+print(sim, flush=True)
+print(message, flush=True)
+
     print("=============================", flush=True)
 
     return jsonify({
