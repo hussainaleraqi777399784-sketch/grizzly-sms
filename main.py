@@ -60,9 +60,9 @@ def webhook():
 
     print("========== NEW SMS ==========", flush=True)
     
-print(sender, flush=True)
-print(sim, flush=True)
-print(message, flush=True)
+    print(sender, flush=True)
+    print(sim, flush=True)
+    print(message, flush=True)
 
     print("=============================", flush=True)
 
