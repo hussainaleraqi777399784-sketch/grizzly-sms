@@ -1,7 +1,7 @@
 
+
 from flask import Flask, request, jsonify
 import os
-import json
 
 app = Flask(__name__)
 
@@ -13,45 +13,45 @@ def home():
 @app.route("/webhook", methods=["GET", "POST"])
 def webhook():
 
-    raw_body = request.get_data(
-        cache=True,
-        as_text=True
+    data = request.get_json(silent=True) or {}
+    payload = data.get("payload") or {}
+
+    sender = (
+        data.get("from")
+        or payload.get("from")
+        or data.get("sender")
+        or ""
     )
 
-    data = request.get_json(silent=True)
+    message = (
+        data.get("text")
+        or payload.get("text")
+        or data.get("message")
+        or ""
+    )
 
-    print("\n========== REQUEST RECEIVED ==========", flush=True)
+    sim = (
+        data.get("sim")
+        or payload.get("sim")
+        or ""
+    )
 
-    print("METHOD:", request.method, flush=True)
-    print("CONTENT TYPE:", request.content_type, flush=True)
+    # تجاهل الطلبات الفارغة
+    if not sender and not message:
+        print("EMPTY REQUEST - IGNORED", flush=True)
+        return jsonify({"status": "ignored"}), 200
 
-    print("RAW BODY:", repr(raw_body), flush=True)
-
-    print("JSON DATA:", flush=True)
-    print(json.dumps(
-        data,
-        ensure_ascii=False,
-        indent=2
-    ) if data is not None else "No JSON", flush=True)
-
-    print("FORM DATA:", flush=True)
-    print(json.dumps(
-        request.form.to_dict(),
-        ensure_ascii=False,
-        indent=2
-    ), flush=True)
-
-    print("QUERY DATA:", flush=True)
-    print(json.dumps(
-        request.args.to_dict(),
-        ensure_ascii=False,
-        indent=2
-    ), flush=True)
-
-    print("======================================\n", flush=True)
+    print("========== NEW SMS ==========", flush=True)
+    print("SENDER:", sender, flush=True)
+    print("SIM:", sim, flush=True)
+    print("MESSAGE:", message, flush=True)
+    print("=============================", flush=True)
 
     return jsonify({
-        "status": "received"
+        "status": "success",
+        "sender": sender,
+        "sim": sim,
+        "message": message
     }), 200
 
 
