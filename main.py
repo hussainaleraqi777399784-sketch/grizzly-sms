@@ -2,44 +2,15 @@
 from flask import Flask, request, jsonify
 import os
 import time
-import hashlib
-import threading
 import requests
 
 app = Flask(__name__)
 
 GRIZZLY_URL = "https://api.grizzlysms.com/agent/api/sms"
 
-# سجل مؤقت لمنع تكرار الرسائل أثناء تشغيل السيرفر
-processed_messages = {}
-processing_messages = set()
-message_lock = threading.Lock()
-
-
 @app.route("/", methods=["GET"])
 def home():
     return "SMS Server is Running", 200
-
-
-# فحص متغيرات Railway
-@app.route("/check-config", methods=["GET"])
-def check_config():
-
-    partner_key = (
-        os.environ.get("GRIZZLY_PARTNER_KEY") or ""
-    ).strip()
-
-    receiving_phone = (
-        os.environ.get("DEFAULT_RECEIVING_PHONE") or ""
-    ).strip()
-
-    return jsonify({
-        "partner_key_exists": bool(partner_key),
-        "receiving_phone_exists": bool(receiving_phone),
-        "configuration_ready": bool(
-            partner_key and receiving_phone
-        )
-    }), 200
 
 
 @app.route("/webhook", methods=["GET", "POST"])
@@ -48,101 +19,53 @@ def webhook():
     data = request.get_json(silent=True) or {}
     payload = data.get("payload") or {}
 
-    sender = (
+    sender = str(
         data.get("from")
         or payload.get("from")
         or data.get("sender")
         or ""
-    )
+    ).strip()
 
-    message = (
+    message = str(
         data.get("text")
         or payload.get("text")
         or data.get("message")
         or ""
-    )
+    ).strip()
 
-    sim = (
+    sim = str(
         data.get("sim")
         or payload.get("sim")
         or ""
-    )
+    ).strip()
 
     received_stamp = (
         data.get("receivedStamp")
         or payload.get("receivedStamp")
     )
 
-    sender = str(sender).strip()
-    message = str(message).strip()
-
-    # تجاهل الطلبات الفارغة
-    if not sender or not message:
+    if not sender and not message:
         print("EMPTY REQUEST - IGNORED", flush=True)
         return jsonify({"status": "ignored"}), 200
 
-    partner_key = (
-        os.environ.get("GRIZZLY_PARTNER_KEY") or ""
-    ).strip()
+    if not sender or not message:
+        print("INCOMPLETE SMS - NOT FORWARDED", flush=True)
+        return jsonify({"status": "incomplete"}), 200
 
-    receiving_phone = (
-        os.environ.get("DEFAULT_RECEIVING_PHONE") or ""
-    ).strip()
+    partner_key = os.environ.get("GRIZZLY_PARTNER_KEY")
+    receiving_phone = os.environ.get("DEFAULT_RECEIVING_PHONE")
 
     if not partner_key or not receiving_phone:
-        print("ERROR: Missing Railway environment variable", flush=True)
+        print("ERROR: Missing Railway variables", flush=True)
         return jsonify({"status": "configuration_error"}), 500
 
     try:
-        phone = int(receiving_phone)
+        phone = int(receiving_phone.lstrip("+"))
 
-        # إنشاء رقم ثابت للرسالة اعتماداً على وقت استقبالها
         if received_stamp:
-            try:
-                sms_id = int(received_stamp)
-            except (ValueError, TypeError):
-                sms_id = int(time.time() * 1000)
+            sms_id = int(received_stamp)
         else:
             sms_id = int(time.time() * 1000)
-
-        # مفتاح لمنع إعادة معالجة الرسالة نفسها
-        if received_stamp:
-            event_id = str(received_stamp)
-        else:
-            raw_id = sender + "|" + message
-            event_id = hashlib.sha256(
-                raw_id.encode("utf-8")
-            ).hexdigest()
-
-        with message_lock:
-
-            # تنظيف السجلات القديمة بعد 24 ساعة
-            now = time.time()
-
-            for old_id in list(processed_messages):
-                if now - processed_messages[old_id] > 86400:
-                    del processed_messages[old_id]
-
-            # الرسالة سبق إرسالها بنجاح
-            if event_id in processed_messages:
-                print("DUPLICATE SMS - IGNORED", flush=True)
-                return jsonify({
-                    "status": "duplicate_ignored"
-                }), 200
-
-            # الرسالة قيد المعالجة
-            if event_id in processing_messages:
-                print("SMS ALREADY PROCESSING", flush=True)
-                return jsonify({
-                    "status": "already_processing"
-                }), 200
-
-            processing_messages.add(event_id)
-
-        print("========== NEW SMS ==========", flush=True)
-        print("SENDER:", sender, flush=True)
-        print("SIM:", sim, flush=True)
-        print("MESSAGE:", message, flush=True)
 
         grizzly_data = {
             "action": "PUSH_SMS",
@@ -154,69 +77,41 @@ def webhook():
         }
 
         headers = {
+            "Content-Type": "application/json; charset=utf-8",
             "User-Agent": "GrizzlySMS-Partner/1.0"
         }
 
-        try:
-            response = requests.post(
-                GRIZZLY_URL,
-                json=grizzly_data,
-                headers=headers,
-                timeout=20
-            )
+        print("========== NEW SMS ==========", flush=True)
+        print("SENDER:", sender, flush=True)
+        print("SIM:", sim, flush=True)
+        print("RECEIVING PHONE:", phone, flush=True)
+        print("MESSAGE:", message, flush=True)
 
-            print(
-                "GRIZZLY HTTP:",
-                response.status_code,
-                flush=True
-            )
+        response = requests.post(
+            GRIZZLY_URL,
+            json=grizzly_data,
+            headers=headers,
+            timeout=20
+        )
 
-            try:
-                result = response.json()
-            except ValueError:
-                result = {"response": response.text}
+        print("GRIZZLY HTTP:", response.status_code, flush=True)
+        print("GRIZZLY RESPONSE:", response.text, flush=True)
 
-            print(
-                "GRIZZLY RESPONSE:",
-                result,
-                flush=True
-            )
+        result = response.json()
 
-            if response.ok and result.get("status") == "SUCCESS":
+        if response.ok and result.get("status") == "SUCCESS":
+            print("GRIZZLY DELIVERY: SUCCESS", flush=True)
+            return jsonify({"status": "success"}), 200
 
-                with message_lock:
-                    processed_messages[event_id] = time.time()
-
-                print(
-                    "GRIZZLY DELIVERY: SUCCESS",
-                    flush=True
-                )
-
-                return jsonify({
-                    "status": "success"
-                }), 200
-
-            print(
-                "GRIZZLY DELIVERY: FAILED",
-                flush=True
-            )
-
-            return jsonify({
-                "status": "grizzly_error",
-                "details": result
-            }), 502
-
-        finally:
-            with message_lock:
-                processing_messages.discard(event_id)
-
-    except Exception as e:
-
-        print("ERROR:", str(e), flush=True)
-
+        print("GRIZZLY DELIVERY: FAILED", flush=True)
         return jsonify({
-            "status": "error"
-        }), 500
+            "status": "grizzly_error",
+            "response": result
+        }), 502
+
+    except Exception as error:
+        print("ERROR:", str(error), flush=True)
+        return jsonify({"status": "error"}), 500
 
 
 if __name__ == "__main__":
