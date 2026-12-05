@@ -10,11 +10,12 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 
 # =========================================================
-# RAILWAY ENVIRONMENT VARIABLES
+# RAILWAY VARIABLES
 # =========================================================
 
 PARTNER_KEY = os.getenv("GRIZZLY_PARTNER_KEY", "").strip()
 GRIZZLY_API_KEY = os.getenv("GRIZZLY_API_KEY", "").strip()
+
 RECEIVING_PHONE = (
     os.getenv("DEFAULT_RECEIVING_PHONE", "").strip().lstrip("+")
 )
@@ -22,14 +23,11 @@ RECEIVING_PHONE = (
 SIM_COUNTRY_CODE = int(os.getenv("SIM_COUNTRY_CODE", "30"))
 
 # =========================================================
-# GRIZZLY SETTINGS
+# GRIZZLY API
 # =========================================================
 
 GRIZZLY_SMS_URL = "https://api.grizzlysms.com/agent/api/sms"
 GRIZZLY_SERVICES_URL = "https://grizzlysms.com/stubs/handler_api.php"
-
-# First test: Telegram only
-TEST_SERVICE = "tg"
 
 DATABASE_PATH = os.getenv("DATABASE_PATH", "grizzly_state.db")
 SERVICE_CACHE_SECONDS = 300
@@ -40,8 +38,13 @@ HTTP.headers.update({
     "Accept": "application/json",
 })
 
+# One physical SIM = one active activation at a time.
 state_lock = threading.RLock()
-service_cache = {"time": 0, "codes": []}
+
+service_cache = {
+    "time": 0,
+    "codes": []
+}
 
 
 # =========================================================
@@ -74,7 +77,7 @@ def init_db():
 
 
 # =========================================================
-# GENERAL HELPERS
+# HELPERS
 # =========================================================
 
 def json_response(data, http_status=200):
@@ -106,8 +109,13 @@ def valid_partner_key(data):
     return bool(PARTNER_KEY) and supplied_key(data) == PARTNER_KEY
 
 
-def active_activation():
-    with db_connect() as conn:
+def active_activation(conn=None):
+    close_conn = conn is None
+
+    if conn is None:
+        conn = db_connect()
+
+    try:
         row = conn.execute("""
             SELECT *
             FROM activation
@@ -118,9 +126,13 @@ def active_activation():
 
         return dict(row) if row else None
 
+    finally:
+        if close_conn:
+            conn.close()
+
 
 # =========================================================
-# LOAD GRIZZLY SERVICE CODES
+# LOAD ALL GRIZZLY SERVICE CODES
 # =========================================================
 
 def get_service_codes(force=False):
@@ -150,16 +162,14 @@ def get_service_codes(force=False):
 
     result = response.json()
 
-    if not isinstance(result, dict):
-        raise RuntimeError("Invalid service-list response")
-
-    if result.get("status") != "success":
-        raise RuntimeError("Grizzly service-list request failed")
-
-    services = result.get("services")
+    services = (
+        result.get("services")
+        if isinstance(result, dict)
+        else None
+    )
 
     if not isinstance(services, list):
-        raise RuntimeError("Missing services list")
+        raise RuntimeError("Invalid Grizzly service-list response")
 
     codes = []
 
@@ -170,14 +180,16 @@ def get_service_codes(force=False):
             if code and code not in codes:
                 codes.append(code)
 
-    if TEST_SERVICE not in codes:
-        raise RuntimeError("Telegram service code tg not found")
+    if not codes:
+        raise RuntimeError("Grizzly returned no service codes")
 
     service_cache["codes"] = codes
     service_cache["time"] = now
 
+    print("================================", flush=True)
     print("SERVICE CODES LOADED:", len(codes), flush=True)
-    print("TEST SERVICE AVAILABLE: tg", flush=True)
+    print("ALL SERVICES MODE: ENABLED", flush=True)
+    print("================================", flush=True)
 
     return codes
 
@@ -207,23 +219,31 @@ def handle_get_services(data):
             "error": "Could not load service codes"
         })
 
-    if TEST_SERVICE not in codes:
-        return json_response({
-            "status": "ERROR",
-            "error": "Telegram service unavailable"
-        })
-
     current = active_activation()
 
+    # The same SIM is never advertised as available
+    # for another activation while it is reserved.
     available_count = 0 if current else 1
 
-    print(
-        "GET_SERVICES RESPONSE:",
-        "COUNTRY:", SIM_COUNTRY_CODE,
-        "SERVICE: tg",
-        "AVAILABLE:", available_count,
-        flush=True
-    )
+    services = {
+        code: available_count
+        for code in codes
+    }
+
+    print("================================", flush=True)
+    print("GET_SERVICES RESPONSE", flush=True)
+    print("COUNTRY:", SIM_COUNTRY_CODE, flush=True)
+    print("TOTAL SERVICES:", len(codes), flush=True)
+    print("AVAILABLE PER SERVICE:", available_count, flush=True)
+
+    if current:
+        print(
+            "SIM RESERVED FOR SERVICE:",
+            current["service"],
+            flush=True
+        )
+
+    print("================================", flush=True)
 
     return json_response({
         "status": "SUCCESS",
@@ -231,9 +251,7 @@ def handle_get_services(data):
             {
                 "country": SIM_COUNTRY_CODE,
                 "operatorMap": {
-                    "any": {
-                        "tg": available_count
-                    }
+                    "any": services
                 }
             }
         ]
@@ -255,7 +273,7 @@ def handle_get_number(data):
         })
 
     if not RECEIVING_PHONE or not RECEIVING_PHONE.isdigit():
-        print("GET_NUMBER: INVALID RECEIVING PHONE", flush=True)
+        print("GET_NUMBER: RECEIVING PHONE INVALID", flush=True)
 
         return json_response({
             "status": "ERROR",
@@ -273,23 +291,22 @@ def handle_get_number(data):
     service = str(data.get("service") or "").strip()
     operator = str(data.get("operator") or "any").strip() or "any"
 
-    if country != SIM_COUNTRY_CODE:
-        print("GET_NUMBER: COUNTRY NOT AVAILABLE", country, flush=True)
-        return json_response({"status": "NO_NUMBERS"})
+    print("================================", flush=True)
+    print("GET_NUMBER REQUEST", flush=True)
+    print("SERVICE:", service, flush=True)
+    print("COUNTRY:", country, flush=True)
+    print("OPERATOR:", operator, flush=True)
 
-    if service != TEST_SERVICE:
-        print("GET_NUMBER: SERVICE NOT AVAILABLE", service, flush=True)
+    if country != SIM_COUNTRY_CODE:
+        print("GET_NUMBER: COUNTRY NOT AVAILABLE", flush=True)
         return json_response({"status": "NO_NUMBERS"})
 
     if operator != "any":
-        print("GET_NUMBER: OPERATOR NOT AVAILABLE", operator, flush=True)
+        print("GET_NUMBER: OPERATOR NOT AVAILABLE", flush=True)
         return json_response({"status": "NO_NUMBERS"})
 
     try:
         codes = get_service_codes()
-
-        if TEST_SERVICE not in codes:
-            return json_response({"status": "NO_NUMBERS"})
 
     except Exception as exc:
         print("GET_NUMBER SERVICE ERROR:", str(exc), flush=True)
@@ -299,7 +316,11 @@ def handle_get_number(data):
             "error": "Service list unavailable"
         })
 
-    # Check excluded phone prefixes
+    if service not in codes:
+        print("GET_NUMBER: UNKNOWN SERVICE", service, flush=True)
+        return json_response({"status": "NO_NUMBERS"})
+
+    # Check prohibited phone prefixes.
     exception_prefixes = data.get("exceptionPhoneSet") or []
 
     if isinstance(exception_prefixes, list):
@@ -307,7 +328,7 @@ def handle_get_number(data):
             prefix = str(prefix).strip()
 
             if prefix and RECEIVING_PHONE.startswith(prefix):
-                print("GET_NUMBER: PHONE EXCLUDED", flush=True)
+                print("GET_NUMBER: PHONE PREFIX EXCLUDED", flush=True)
                 return json_response({"status": "NO_NUMBERS"})
 
     sum_value = data.get("sum")
@@ -324,23 +345,36 @@ def handle_get_number(data):
             "error": "Invalid sum"
         })
 
+    # Lock the SIM globally so two services cannot reserve
+    # the same physical phone at the same time.
     with state_lock:
 
         conn = db_connect()
 
         try:
             existing = conn.execute("""
-                SELECT activation_id
+                SELECT activation_id, service
                 FROM activation
                 WHERE state = 'active'
                 LIMIT 1
             """).fetchone()
 
             if existing:
-                print("GET_NUMBER: SIM ALREADY RESERVED", flush=True)
-                return json_response({"status": "NO_NUMBERS"})
+                print(
+                    "GET_NUMBER: SIM ALREADY RESERVED FOR",
+                    existing["service"],
+                    flush=True
+                )
 
-            activation_id = int(time.time_ns())
+                return json_response({
+                    "status": "NO_NUMBERS"
+                })
+
+            activation_id = time.time_ns()
+
+            # Grizzly Ulong maximum is 2^63 - 1.
+            if activation_id > 9223372036854775807:
+                activation_id = int(time.time() * 1000000)
 
             conn.execute("""
                 INSERT INTO activation
@@ -371,7 +405,7 @@ def handle_get_number(data):
             print("ACTIVATION RESERVED", flush=True)
             print("ACTIVATION ID:", activation_id, flush=True)
             print("SERVICE:", service, flush=True)
-            print("COUNTRY:", country, flush=True)
+            print("PHONE:", RECEIVING_PHONE, flush=True)
             print("================================", flush=True)
 
             return json_response({
@@ -461,9 +495,16 @@ def handle_finish_activation(data):
             print("ACTIVATION FINISHED", flush=True)
             print("ACTIVATION ID:", activation_id, flush=True)
             print("FINISH STATUS:", finish_status, flush=True)
+
+            if finish_status == 3:
+                print("SUCCESSFUL SALE REPORTED BY GRIZZLY", flush=True)
+
+            print("SIM RELEASED FOR NEXT ACTIVATION", flush=True)
             print("================================", flush=True)
 
-            return json_response({"status": "SUCCESS"})
+            return json_response({
+                "status": "SUCCESS"
+            })
 
         except Exception as exc:
             conn.rollback()
@@ -487,7 +528,7 @@ def partner_dispatch(data):
 
     action = str(data.get("action") or "").strip().upper()
 
-    # Never print the API key or the complete request body.
+    # Never print API keys or full request bodies.
     print("================================", flush=True)
     print("GRIZZLY REQUEST RECEIVED", flush=True)
     print("ACTION:", action or "MISSING", flush=True)
@@ -528,7 +569,7 @@ def home():
 
 
 # =========================================================
-# ANDROID SMS WEBHOOK
+# SMS WEBHOOK
 # =========================================================
 
 @app.route("/webhook", methods=["GET", "POST"])
@@ -547,6 +588,7 @@ def webhook():
         or payload.get("from")
         or data.get("sender")
         or payload.get("sender")
+        or payload.get("phoneNumber")
         or ""
     ).strip()
 
@@ -565,12 +607,10 @@ def webhook():
 
     if not sender and not message:
         print("EMPTY SMS REQUEST - IGNORED", flush=True)
-
         return json_response({"status": "ignored"})
 
     if not sender or not message:
         print("INCOMPLETE SMS - NOT FORWARDED", flush=True)
-
         return json_response({"status": "incomplete"})
 
     if not PARTNER_KEY or not RECEIVING_PHONE:
@@ -582,11 +622,13 @@ def webhook():
 
     try:
         try:
-            sms_id = int(received_stamp) if received_stamp else int(
-                time.time() * 1000
+            sms_id = (
+                int(received_stamp)
+                if received_stamp
+                else time.time_ns()
             )
         except (TypeError, ValueError):
-            sms_id = int(time.time() * 1000)
+            sms_id = time.time_ns()
 
         grizzly_data = {
             "action": "PUSH_SMS",
@@ -631,7 +673,9 @@ def webhook():
         if response.ok and result.get("status") == "SUCCESS":
             print("GRIZZLY DELIVERY: SUCCESS", flush=True)
 
-            return json_response({"status": "success"})
+            return json_response({
+                "status": "success"
+            })
 
         return json_response({
             "status": "grizzly_error",
@@ -659,8 +703,7 @@ def health():
         "partner_key_exists": bool(PARTNER_KEY),
         "grizzly_api_key_exists": bool(GRIZZLY_API_KEY),
         "receiving_phone_exists": bool(RECEIVING_PHONE),
-        "country_code": SIM_COUNTRY_CODE,
-        "test_service": TEST_SERVICE
+        "country_code": SIM_COUNTRY_CODE
     })
 
 
